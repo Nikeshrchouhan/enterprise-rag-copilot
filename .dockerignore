@@ -1,0 +1,11 @@
+.venv/
+.git/
+.superpowers/
+.worktrees/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.env
+docs/
+tests/
+sample_corpus/
