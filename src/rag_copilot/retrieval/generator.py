@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import logging
 import time
@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 from rag_copilot.ingestion.embeddings import _is_rate_limit_error
 from rag_copilot.retrieval.models import RetrievedChunk
+from rag_copilot.retrieval.sanitizer import sanitize_chat_history
 
 if TYPE_CHECKING:
     from rag_copilot.config import Settings
@@ -137,17 +138,14 @@ class GroundedGenerator:
     def rewrite_if_needed(
         self,
         question: str,
-        history: list[dict[str, str]] | None = None,
+        history: Sequence[Mapping[str, Any]] | None = None,
     ) -> str:
         """Rewrite a follow-up question into a standalone query when history is present."""
         if not history:
             return question
 
-        turns = [
-            f"{turn.get('role', 'user')}: {turn.get('content', '').strip()}"
-            for turn in history[-6:]
-            if turn.get("content", "").strip()
-        ]
+        sanitized_turns = sanitize_chat_history(history, max_turns=6)
+        turns = [f"{turn['role']}: {turn['content']}" for turn in sanitized_turns]
         if not turns:
             return question
 

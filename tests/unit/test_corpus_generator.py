@@ -3,7 +3,8 @@ import yaml
 import pymupdf4llm
 
 from data_gen.apply_cdc_demo import apply_cdc_demo_changes
-from data_gen.generate_corpus import generate_corpus
+from data_gen.generate_corpus import generate_corpus, seed_baseline_corpus_if_empty
+from rag_copilot.storage.base import InMemoryObjectStore
 
 
 EXPECTED_BASELINE_FILES = {
@@ -192,3 +193,24 @@ def test_apply_cdc_demo_changes_uploads_v2_and_deletes_tombstones(tmp_path: Path
 
     assert "incidents/INC-2026-063_schema_drift_checkout.md" not in store.objects
     assert store.deleted == ["incidents/INC-2026-063_schema_drift_checkout.md"]
+
+
+def test_seed_baseline_corpus_if_empty_is_idempotent(tmp_path: Path):
+    store = InMemoryObjectStore()
+
+    seeded = seed_baseline_corpus_if_empty(store, output_dir=tmp_path)
+    assert seeded == 24
+    listed = store.list_objects()
+    assert len(listed) == 24
+    assert {obj.key for obj in listed} == EXPECTED_BASELINE_FILES
+    assert all(not obj.key.startswith("v2_changes/") for obj in listed)
+    assert b"90 days" in store.get_object_bytes("policies/policy_data_retention_2026.md")
+
+    # Simulate v2 CDC updates; repeat seeding must not overwrite existing bucket state
+    apply_cdc_demo_changes(store, tmp_path)
+    seeded_again = seed_baseline_corpus_if_empty(store, output_dir=tmp_path)
+    assert seeded_again == 0
+    assert b"180 days" in store.get_object_bytes("policies/policy_data_retention_2026.md")
+    keys_after = {obj.key for obj in store.list_objects()}
+    assert "incidents/INC-2026-063_schema_drift_checkout.md" not in keys_after
+    assert "runbooks/runbook_composer_scheduler_heartbeat.md" in keys_after

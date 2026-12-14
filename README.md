@@ -95,13 +95,20 @@ Services started:
 - **Qdrant:** `http://localhost:6333`
 - **PostgreSQL:** `localhost:5432` (`rag_copilot`)
 
-### 3. Generate Corpus, Seed MinIO & Run Initial Sync
-Generate the 24-file baseline corpus (`sample_corpus/`) and upload the baseline files (excluding `v2_changes/`) to the `enterprise-docs` bucket in MinIO:
+### 3. Initial Sync (Auto-Seeded on Startup)
+On first startup, the `corpus-init` service checks the `enterprise-docs` bucket in MinIO and, if empty, automatically generates and uploads the 24 baseline documents (excluding `v2_changes/`). Subsequent `docker compose up` restarts skip seeding when the bucket already contains objects so CDC demo state is preserved.
+
+Open **Tab 2 — Data Pipeline & CDC Inspector** in `http://localhost:8501` and click **Trigger Incremental Sync** (or `curl -X POST http://localhost:8000/api/v1/sync/trigger`).
+
+<details>
+<summary>Optional: generate or re-seed the corpus manually from your host</summary>
+
 ```bash
 python -m data_gen.generate_corpus --output-dir sample_corpus
 python -c "from pathlib import Path; from rag_copilot.config import get_settings; from rag_copilot.storage.minio_store import MinIOStore; s = get_settings(); s.minio_endpoint='localhost:9000'; store = MinIOStore.from_settings(s); store.ensure_bucket(); root = Path('sample_corpus'); [store.put_object_bytes(p.relative_to(root).as_posix(), p.read_bytes(), 'application/pdf' if p.suffix == '.pdf' else 'text/plain') for p in root.rglob('*') if p.is_file() and 'v2_changes' not in p.parts]"
 ```
-Then open **Tab 2 — Data Pipeline & CDC Inspector** in `http://localhost:8501` and click **Trigger Incremental Sync** (or `curl -X POST http://localhost:8000/api/v1/sync/trigger`).
+
+</details>
 
 ---
 

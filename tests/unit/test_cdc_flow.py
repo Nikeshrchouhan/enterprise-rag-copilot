@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from fpdf import FPDF
 from prefect import Flow
+import pytest
 from qdrant_client import QdrantClient
 
+from rag_copilot.config import Settings
 from rag_copilot.db.postgres import DocSyncRecord
 from rag_copilot.db.qdrant_store import QdrantStore
 from rag_copilot.ingestion.chunker import TextChunk
@@ -14,6 +17,7 @@ from rag_copilot.pipelines import (
     CDCDiff,
     compute_cdc_diff,
     run_incremental_ingest,
+    trigger_incremental_ingest_flow,
 )
 from rag_copilot.storage.base import InMemoryObjectStore, ObjectMeta
 
@@ -372,3 +376,68 @@ def test_run_incremental_ingest_falls_back_to_sha256_when_etag_is_none_and_isola
     second = run_incremental_ingest.fn(store, postgres, qdrant, embedder, bm25)
     assert second == {"upserted": 0, "deleted": 0, "unchanged": 1, "failed": 1}
     assert embedder.calls == []
+
+
+def test_trigger_incremental_ingest_flow_serializes_zero_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    assert isinstance(trigger_incremental_ingest_flow, Flow)
+
+    serialized = trigger_incremental_ingest_flow.serialize_parameters(
+        {"chunk_max_chars": 1800, "chunk_overlap_chars": 240, "prefix": ""}
+    )
+    assert serialized == {"chunk_max_chars": 1800, "chunk_overlap_chars": 240, "prefix": ""}
+    dumped = json.dumps(serialized).lower()
+    for secret_key in (
+        "gemini_api_key",
+        "minio_secret_key",
+        "minio_access_key",
+        "postgres_dsn",
+        "api_key",
+        "secret_key",
+        "dsn",
+    ):
+        assert secret_key not in dumped
+
+    store = InMemoryObjectStore()
+    postgres = _FakePostgresRepo()
+    qdrant = _SpyQdrantStore()
+    embedder = _FakeGeminiEmbedder()
+    bm25 = _FakeBM25Embedder()
+    test_settings = Settings(
+        gemini_api_key="super-secret-gemini-key",
+        minio_secret_key="super-secret-minio-key",
+        postgres_dsn="postgresql://user:supersecret@db:5432/rag",
+        chunk_max_chars=1200,
+        chunk_overlap_chars=150,
+    )
+
+    monkeypatch.setattr("rag_copilot.pipelines.ingest_flow.get_settings", lambda: test_settings)
+    monkeypatch.setattr("rag_copilot.pipelines.ingest_flow.MinIOStore.from_settings", lambda s: store)
+    monkeypatch.setattr("rag_copilot.pipelines.ingest_flow.PostgresRepo.from_settings", lambda s: postgres)
+    monkeypatch.setattr("rag_copilot.pipelines.ingest_flow.QdrantStore.from_settings", lambda s: qdrant)
+    monkeypatch.setattr("rag_copilot.pipelines.ingest_flow.GeminiEmbedder.from_settings", lambda s: embedder)
+    monkeypatch.setattr("rag_copilot.pipelines.ingest_flow.BM25Embedder", lambda: bm25)
+
+    captured: dict[str, Any] = {}
+
+    def fake_run_fn(**kwargs: Any) -> dict[str, int]:
+        captured.update(kwargs)
+        return {"upserted": 0, "deleted": 0, "unchanged": 0, "failed": 0}
+
+    monkeypatch.setattr(run_incremental_ingest, "fn", fake_run_fn)
+
+    summary = trigger_incremental_ingest_flow.fn(
+        chunk_max_chars=1200,
+        chunk_overlap_chars=150,
+        prefix="runbooks/",
+    )
+    assert summary == {"upserted": 0, "deleted": 0, "unchanged": 0, "failed": 0}
+    assert captured["store"] is store
+    assert captured["postgres"] is postgres
+    assert captured["qdrant"] is qdrant
+    assert captured["embedder"] is embedder
+    assert captured["bm25"] is bm25
+    assert captured["chunk_max_chars"] == 1200
+    assert captured["chunk_overlap_chars"] == 150
+    assert captured["prefix"] == "runbooks/"

@@ -31,6 +31,32 @@ services:
     networks:
       - rag_net
 
+  corpus-init:
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    command:
+      [
+        "python",
+        "-m",
+        "data_gen.generate_corpus",
+        "--output-dir",
+        "/tmp/sample_corpus",
+        "--seed-minio",
+      ]
+    environment:
+      MINIO_ENDPOINT: ${MINIO_ENDPOINT:-minio:9000}
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-minioadmin}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-minioadmin}
+      MINIO_BUCKET: ${MINIO_BUCKET:-enterprise-docs}
+      MINIO_SECURE: ${MINIO_SECURE:-false}
+    depends_on:
+      minio-init:
+        condition: service_completed_successfully
+    restart: "no"
+    networks:
+      - rag_net
+
   qdrant:
     image: qdrant/qdrant:latest
     ports:
@@ -102,6 +128,8 @@ services:
       minio:
         condition: service_healthy
       minio-init:
+        condition: service_completed_successfully
+      corpus-init:
         condition: service_completed_successfully
       qdrant:
         condition: service_healthy

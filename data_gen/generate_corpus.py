@@ -5,8 +5,12 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from fpdf import FPDF
+
+if TYPE_CHECKING:
+    from rag_copilot.storage.base import ObjectStorePort
 
 _FIXED_PDF_TIMESTAMP = datetime(2026, 12, 12, 0, 0, 0, tzinfo=timezone.utc)
 
@@ -781,6 +785,47 @@ def generate_corpus(output_dir: Path) -> list[Path]:
     return sorted(baseline_files)
 
 
+def _content_type_for_path(path: Path) -> str:
+    """Return an appropriate MIME content type for a generated corpus file."""
+    suffix = path.suffix.lower()
+    if suffix == ".pdf":
+        return "application/pdf"
+    if suffix == ".md":
+        return "text/markdown"
+    if suffix in {".yml", ".yaml"}:
+        return "text/yaml"
+    if suffix == ".sql":
+        return "application/sql"
+    return "text/plain"
+
+
+def seed_baseline_corpus_if_empty(
+    store: ObjectStorePort,
+    output_dir: Path = Path("sample_corpus"),
+) -> int:
+    """Generate and upload the 24 baseline files only when ``store`` is empty.
+
+    Returns the number of uploaded baseline objects (``0`` if already seeded).
+    """
+    ensure_bucket = getattr(store, "ensure_bucket", None)
+    if callable(ensure_bucket):
+        ensure_bucket()
+
+    if store.list_objects():
+        return 0
+
+    output_dir = Path(output_dir)
+    baseline_files = generate_corpus(output_dir)
+    for file_path in baseline_files:
+        key = file_path.relative_to(output_dir).as_posix()
+        store.put_object_bytes(
+            key,
+            file_path.read_bytes(),
+            _content_type_for_path(file_path),
+        )
+    return len(baseline_files)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Generate NovaCart Retail synthetic enterprise corpus."
@@ -791,7 +836,24 @@ def main() -> None:
         default=Path("sample_corpus"),
         help="Destination directory for the generated corpus (default: sample_corpus)",
     )
+    parser.add_argument(
+        "--seed-minio",
+        action="store_true",
+        help="Seed the 24 baseline files into MinIO when the bucket is empty.",
+    )
     args = parser.parse_args()
+    if args.seed_minio:
+        from rag_copilot.config import get_settings
+        from rag_copilot.storage.minio_store import MinIOStore
+
+        store = MinIOStore.from_settings(get_settings())
+        seeded = seed_baseline_corpus_if_empty(store, args.output_dir)
+        if seeded:
+            print(f"Seeded {seeded} baseline files into MinIO from {args.output_dir}")
+        else:
+            print("MinIO bucket already contains objects; skipped baseline seeding")
+        return
+
     files = generate_corpus(args.output_dir)
     print(f"Generated {len(files)} baseline files and v2_changes/ in {args.output_dir}")
 

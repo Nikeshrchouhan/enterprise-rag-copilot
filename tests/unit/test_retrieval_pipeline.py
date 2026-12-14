@@ -52,6 +52,15 @@ def test_sanitize_query_strips_control_chars_redacts_pii_and_truncates():
         sanitize_query("valid query", max_chars=0)
 
 
+def test_sanitize_query_normalizes_newlines_and_tabs_without_word_concatenation():
+    assert (
+        sanitize_query("Fix this error:\n\tERR_BQ_403_SA_TOKEN")
+        == "Fix this error: ERR_BQ_403_SA_TOKEN"
+    )
+    assert sanitize_query("Line1\r\nLine2\t\tLine3") == "Line1 Line2 Line3"
+    assert sanitize_query("  foo\x00bar\n   baz  ") == "foobar baz"
+
+
 def test_reranker_filters_threshold_sorts_descending_and_caps_top_k(
     monkeypatch: pytest.MonkeyPatch,
 ):

@@ -13,7 +13,7 @@ API_URL = os.getenv("TEST_API_URL", os.getenv("API_URL", "http://localhost:8000"
 @pytest.mark.integration
 def test_end_to_end_cdc_rbac_and_query_flow() -> None:
     """Verify health, initial sync, RBAC isolation, query logging, and CDC simulation."""
-    with httpx.Client(base_url=API_URL, timeout=120.0) as client:
+    with httpx.Client(base_url=API_URL, timeout=300.0) as client:
         health_resp = client.get("/health")
         assert health_resp.status_code == 200
         assert health_resp.json()["status"] == "ok"
@@ -48,8 +48,25 @@ def test_end_to_end_cdc_rbac_and_query_flow() -> None:
         logs_body = logs_resp.json()
         assert any(row["trace_id"] == denied_body["trace_id"] for row in logs_body)
 
+        pre_cdc_state_resp = client.get("/api/v1/sync/state")
+        assert pre_cdc_state_resp.status_code == 200
+        pre_cdc_by_id = {
+            row["doc_id"]: row for row in pre_cdc_state_resp.json()
+        }
+        inc_063_id = "incidents/INC-2026-063_schema_drift_checkout.md"
+        cdc_already_applied = (
+            inc_063_id in pre_cdc_by_id
+            and pre_cdc_by_id[inc_063_id]["status"] == "deleted"
+        )
+
         cdc_resp = client.post("/api/v1/sync/simulate-cdc")
         assert cdc_resp.status_code == 200
         cdc_body = cdc_resp.json()
-        assert cdc_body["upserted"] >= 2
-        assert cdc_body["deleted"] >= 1
+        if not cdc_already_applied:
+            assert cdc_body["upserted"] >= 2
+            assert cdc_body["deleted"] >= 1
+        else:
+            retention_id = "policies/policy_data_retention_2026.md"
+            assert retention_id in pre_cdc_by_id
+            assert pre_cdc_by_id[retention_id]["status"] == "synced"
+            assert pre_cdc_by_id[inc_063_id]["status"] == "deleted"

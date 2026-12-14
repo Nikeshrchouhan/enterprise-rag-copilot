@@ -213,6 +213,45 @@ def test_generator_rewrite_if_needed_passthrough_and_history_rewrite():
     )
 
 
+def test_generator_rewrite_if_needed_handles_none_content_and_redacts_history():
+    client = _FakeGenAIClient(
+        lambda **kwargs: SimpleNamespace(text="Standalone query without PII")
+    )
+    generator = GroundedGenerator(api_key="test-key", client=client)
+
+    # All-None / whitespace history skips LLM call
+    assert (
+        generator.rewrite_if_needed(
+            "What happened?",
+            history=[
+                {"role": "user", "content": None},  # type: ignore[dict-item]
+                {"role": "assistant", "content": "  \n\t "},
+            ],
+        )
+        == "What happened?"
+    )
+    assert client.models.calls == []
+
+    rewritten = generator.rewrite_if_needed(
+        "Follow-up question",
+        history=[
+            {"role": "user", "content": None},  # type: ignore[dict-item]
+            {
+                "role": "user",
+                "content": "Check alice@corp.com using AIzaSyDummyKey123456 and sk-secret987654",
+            },
+        ],
+    )
+    assert rewritten == "Standalone query without PII"
+    assert len(client.models.calls) == 1
+    sent_prompt = client.models.calls[0]["contents"]
+    assert "alice@corp.com" not in sent_prompt
+    assert "AIzaSyDummyKey123456" not in sent_prompt
+    assert "sk-secret987654" not in sent_prompt
+    assert "[REDACTED_EMAIL]" in sent_prompt
+    assert sent_prompt.count("[REDACTED_KEY]") == 2
+
+
 class _FakePostgres:
     def __init__(self) -> None:
         self.logged_queries: list[dict[str, Any]] = []
@@ -602,3 +641,97 @@ def test_api_query_logs_returns_recent_logs_and_validates_limit(tmp_path: Path):
 
         invalid_resp = client.get("/api/v1/query/logs", params={"limit": 0})
         assert invalid_resp.status_code == 422
+
+
+def test_api_query_chat_history_sanitization_unchanged_rewrite_and_managed_prefect_ingest(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from rag_copilot.api.main import _run_ingest, create_app
+
+    seen_prompts: list[str] = []
+    rewrite_outputs = iter(
+        [
+            "What about fraud rows?",
+            "How does fct_refunds_net_mrr handle bob@corp.com?\n",
+            "   \n\t  ",
+        ]
+    )
+
+    def handler(**kwargs: Any) -> Any:
+        prompt = kwargs["contents"]
+        seen_prompts.append(prompt)
+        if "Rewrite the follow-up" in prompt:
+            return SimpleNamespace(text=next(rewrite_outputs))
+        return SimpleNamespace(text="Grounded answer [doc-1].")
+
+    deps, postgres, retriever, _, _ = _build_test_deps(tmp_path)
+    deps.generator = GroundedGenerator(api_key="test-key", client=_FakeGenAIClient(handler))
+
+    with TestClient(create_app(deps=deps)) as client:
+        # 1. History with None + PII is sanitized before rewrite; unchanged rewrite reports None
+        resp_unchanged = client.post(
+            "/api/v1/query",
+            json={
+                "question": "What about fraud rows?",
+                "user_role": "analyst",
+                "chat_history": [
+                    {"role": "user", "content": None},
+                    {"role": "user", "content": "Contact alice@corp.com with sk-secret123456"},
+                ],
+            },
+        )
+        assert resp_unchanged.status_code == 200
+        assert resp_unchanged.json()["rewritten_question"] is None
+        assert retriever.calls[-1]["question"] == "What about fraud rows?"
+        assert postgres.logged_queries[-1]["rewritten_question"] is None
+        rewrite_prompt = seen_prompts[0]
+        assert "alice@corp.com" not in rewrite_prompt
+        assert "sk-secret123456" not in rewrite_prompt
+        assert "[REDACTED_EMAIL]" in rewrite_prompt
+        assert "[REDACTED_KEY]" in rewrite_prompt
+
+        # 2. Rewritten query itself is re-sanitized via sanitize_query
+        resp_resanitized = client.post(
+            "/api/v1/query",
+            json={
+                "question": "What about fraud rows?",
+                "user_role": "analyst",
+                "chat_history": [{"role": "user", "content": "Tell me about Net MRR"}],
+            },
+        )
+        assert resp_resanitized.status_code == 200
+        expected_clean = "How does fct_refunds_net_mrr handle [REDACTED_EMAIL]?"
+        assert resp_resanitized.json()["rewritten_question"] == expected_clean
+        assert retriever.calls[-1]["question"] == expected_clean
+
+        # 3. Empty rewritten output falls back to sanitized_question and reports None
+        resp_empty_rewrite = client.post(
+            "/api/v1/query",
+            json={
+                "question": "What about fraud rows?",
+                "user_role": "analyst",
+                "chat_history": [{"role": "user", "content": "Tell me about Net MRR"}],
+            },
+        )
+        assert resp_empty_rewrite.status_code == 200
+        assert resp_empty_rewrite.json()["rewritten_question"] is None
+        assert retriever.calls[-1]["question"] == "What about fraud rows?"
+
+    # 4. _run_ingest calls config-only managed flow when Prefect is reachable
+    deps.ingest_fn = None
+    managed_calls: list[dict[str, Any]] = []
+    monkeypatch.setattr("rag_copilot.api.main._is_prefect_reachable", lambda url: True)
+    monkeypatch.setattr(
+        "rag_copilot.pipelines.ingest_flow.trigger_incremental_ingest_flow",
+        lambda **kwargs: managed_calls.append(kwargs)
+        or {"upserted": 1, "deleted": 0, "unchanged": 23, "failed": 0},
+    )
+    ingest_result = _run_ingest(deps)
+    assert ingest_result == {"upserted": 1, "deleted": 0, "unchanged": 23, "failed": 0}
+    assert managed_calls == [
+        {
+            "chunk_max_chars": deps.settings.chunk_max_chars,
+            "chunk_overlap_chars": deps.settings.chunk_overlap_chars,
+        }
+    ]

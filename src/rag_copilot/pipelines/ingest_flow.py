@@ -10,6 +10,7 @@ from typing import Any
 from prefect import flow, task
 from prefect.context import FlowRunContext
 
+from rag_copilot.config import get_settings
 from rag_copilot.db.postgres import DocSyncRecord, PostgresRepo
 from rag_copilot.db.qdrant_store import QdrantStore
 from rag_copilot.ingestion.chunker import chunk_markdown
@@ -17,6 +18,7 @@ from rag_copilot.ingestion.embeddings import BM25Embedder, GeminiEmbedder
 from rag_copilot.ingestion.metadata import resolve_metadata
 from rag_copilot.ingestion.parser import DocumentParseError, parse_document
 from rag_copilot.storage.base import ObjectMeta, ObjectStorePort
+from rag_copilot.storage.minio_store import MinIOStore
 
 logger = logging.getLogger(__name__)
 
@@ -249,3 +251,28 @@ def run_incremental_ingest(
         "unchanged": len(diff.unchanged),
         "failed": failed,
     }
+
+
+@flow(name="incremental-cdc-ingest-managed")
+def trigger_incremental_ingest_flow(
+    chunk_max_chars: int = 1800,
+    chunk_overlap_chars: int = 240,
+    prefix: str = "",
+) -> dict[str, int]:
+    """Build service adapters from settings inside the flow so no secrets are serialized."""
+    settings = get_settings()
+    store = MinIOStore.from_settings(settings)
+    postgres = PostgresRepo.from_settings(settings)
+    qdrant = QdrantStore.from_settings(settings)
+    embedder = GeminiEmbedder.from_settings(settings)
+    bm25 = BM25Embedder()
+    return run_incremental_ingest.fn(
+        store=store,
+        postgres=postgres,
+        qdrant=qdrant,
+        embedder=embedder,
+        bm25=bm25,
+        chunk_max_chars=chunk_max_chars,
+        chunk_overlap_chars=chunk_overlap_chars,
+        prefix=prefix,
+    )

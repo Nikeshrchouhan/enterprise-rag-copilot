@@ -22,7 +22,7 @@ from rag_copilot.ingestion.embeddings import BM25Embedder, GeminiEmbedder
 from rag_copilot.retrieval.generator import GroundedGenerator
 from rag_copilot.retrieval.reranker import CrossEncoderReranker
 from rag_copilot.retrieval.retriever import Retriever
-from rag_copilot.retrieval.sanitizer import sanitize_query
+from rag_copilot.retrieval.sanitizer import sanitize_chat_history, sanitize_query
 from rag_copilot.storage.base import ObjectStorePort
 from rag_copilot.storage.minio_store import MinIOStore
 
@@ -53,7 +53,7 @@ class QueryRequest(BaseModel):
     user_role: Literal["analyst", "data_engineer", "admin"]
     domain: str | None = None
     search_mode: Literal["hybrid_rerank", "vector_only"] = "hybrid_rerank"
-    chat_history: list[dict[str, str]] = Field(default_factory=list)
+    chat_history: list[dict[str, str | None]] = Field(default_factory=list)
 
 
 class FeedbackRequest(BaseModel):
@@ -151,10 +151,16 @@ def _run_ingest(deps: AppDependencies) -> dict[str, int]:
     }
     if deps.ingest_fn is not None:
         return deps.ingest_fn(**kwargs)
-    from rag_copilot.pipelines.ingest_flow import run_incremental_ingest
+    from rag_copilot.pipelines.ingest_flow import (
+        run_incremental_ingest,
+        trigger_incremental_ingest_flow,
+    )
 
     if _is_prefect_reachable(deps.settings.prefect_api_url):
-        return run_incremental_ingest(**kwargs)
+        return trigger_incremental_ingest_flow(
+            chunk_max_chars=deps.settings.chunk_max_chars,
+            chunk_overlap_chars=deps.settings.chunk_overlap_chars,
+        )
     return run_incremental_ingest.fn(**kwargs)
 
 
@@ -218,14 +224,22 @@ def create_app(deps: AppDependencies | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+        sanitized_history = sanitize_chat_history(payload.chat_history)
+
         rewritten_question: str | None = None
         retrieval_question = sanitized_question
-        if payload.chat_history:
-            rewritten_question = current_deps.generator.rewrite_if_needed(
+        if sanitized_history:
+            candidate = current_deps.generator.rewrite_if_needed(
                 sanitized_question,
-                history=payload.chat_history,
+                history=sanitized_history,
             )
-            retrieval_question = rewritten_question
+            try:
+                candidate_clean = sanitize_query(candidate)
+            except ValueError:
+                candidate_clean = sanitized_question
+            if candidate_clean != sanitized_question:
+                rewritten_question = candidate_clean
+                retrieval_question = candidate_clean
 
         try:
             chunks, retrieval_ms, rerank_ms = current_deps.retriever.retrieve(
