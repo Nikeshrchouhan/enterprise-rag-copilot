@@ -11,7 +11,7 @@ import time
 from typing import Any, Literal
 from uuid import uuid4
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 import httpx
 from pydantic import BaseModel, Field
 
@@ -166,6 +166,16 @@ def _serialize_sync_record(record: DocSyncRecord | dict[str, Any]) -> dict[str, 
     return data
 
 
+def _serialize_query_log(record: dict[str, Any]) -> dict[str, Any]:
+    data = dict(record)
+    if data.get("trace_id") is not None:
+        data["trace_id"] = str(data["trace_id"])
+    created_at = data.get("created_at")
+    if created_at is not None and hasattr(created_at, "isoformat"):
+        data["created_at"] = created_at.isoformat()
+    return data
+
+
 def create_app(deps: AppDependencies | None = None) -> FastAPI:
     """Create the FastAPI application, deferring live client setup until lifespan."""
 
@@ -278,6 +288,15 @@ def create_app(deps: AppDependencies | None = None) -> FastAPI:
             "trace_id": payload.trace_id,
             "feedback": payload.feedback,
         }
+
+    @application.get("/api/v1/query/logs")
+    def get_query_logs(
+        request: Request,
+        limit: int = Query(default=20, ge=1, le=200),
+    ) -> list[dict[str, Any]]:
+        current_deps = _get_deps(request)
+        rows = current_deps.postgres.get_recent_query_logs(limit=limit)
+        return [_serialize_query_log(row) for row in rows]
 
     @application.get("/api/v1/sync/state")
     def get_sync_state(request: Request) -> list[dict[str, Any]]:

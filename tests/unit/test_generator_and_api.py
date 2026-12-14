@@ -248,13 +248,24 @@ class _FakePostgres:
         return dict(self.sync_states)
 
     def log_query(self, **kwargs: Any) -> None:
-        self.logged_queries.append(kwargs)
+        record = {
+            **kwargs,
+            "created_at": datetime(2026, 12, 12, 12, 0, tzinfo=timezone.utc),
+            "feedback": kwargs.get("feedback"),
+        }
+        self.logged_queries.append(record)
 
     def update_feedback(self, trace_id: str, feedback: int) -> None:
         self.feedback_updates.append((trace_id, feedback))
+        for entry in self.logged_queries:
+            if entry.get("trace_id") == trace_id:
+                entry["feedback"] = feedback
 
     def get_latest_eval_runs(self, limit: int = 10) -> list[dict[str, Any]]:
         return self.eval_runs[:limit]
+
+    def get_recent_query_logs(self, limit: int = 20) -> list[dict[str, Any]]:
+        return list(reversed(self.logged_queries))[:limit]
 
 
 class _FakeQdrantHealth:
@@ -545,3 +556,49 @@ def test_api_query_empty_chunks_refusal_invalid_feedback_and_degraded_health(
         assert data["services"]["postgres"] == "ok"
         assert data["services"]["minio"] == "ok"
         assert data["services"]["qdrant"].startswith("error:")
+
+
+def test_api_query_logs_returns_recent_logs_and_validates_limit(tmp_path: Path):
+    from rag_copilot.api.main import create_app
+
+    deps, _, _, _, _ = _build_test_deps(tmp_path)
+    with TestClient(create_app(deps=deps)) as client:
+        first = client.post(
+            "/api/v1/query",
+            json={
+                "question": "How is Net MRR computed?",
+                "user_role": "analyst",
+                "search_mode": "hybrid_rerank",
+            },
+        )
+        assert first.status_code == 200
+        first_trace = first.json()["trace_id"]
+
+        second = client.post(
+            "/api/v1/query",
+            json={
+                "question": "Fix ERR_BQ_403_SA_TOKEN",
+                "user_role": "data_engineer",
+                "search_mode": "vector_only",
+            },
+        )
+        assert second.status_code == 200
+        second_trace = second.json()["trace_id"]
+
+        client.post("/api/v1/feedback", json={"trace_id": second_trace, "feedback": 1})
+
+        logs_resp = client.get("/api/v1/query/logs")
+        assert logs_resp.status_code == 200
+        logs = logs_resp.json()
+        assert len(logs) == 2
+        assert logs[0]["trace_id"] == second_trace
+        assert logs[0]["feedback"] == 1
+        assert isinstance(logs[0]["created_at"], str)
+        assert logs[1]["trace_id"] == first_trace
+
+        limited_resp = client.get("/api/v1/query/logs", params={"limit": 1})
+        assert limited_resp.status_code == 200
+        assert len(limited_resp.json()) == 1
+
+        invalid_resp = client.get("/api/v1/query/logs", params={"limit": 0})
+        assert invalid_resp.status_code == 422
