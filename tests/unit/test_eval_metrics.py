@@ -458,3 +458,106 @@ def test_run_both_modes_persists_latest_report_and_postgres(tmp_path: Path):
     assert persisted == results
     assert len(postgres.saved_runs) == 2
     assert {r["search_mode"] for r in postgres.saved_runs} == {"vector_only", "hybrid_rerank"}
+
+
+def test_run_both_modes_reuses_single_default_judge_client(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from types import ModuleType
+    from eval.run_eval import run_both_modes
+
+    mini_dataset = [
+        {
+            "id": "t1",
+            "category": "error_code",
+            "question": "How to fix ERR_BQ_403_SA_TOKEN?",
+            "user_role": "data_engineer",
+            "expected_docs": ["runbooks/runbook_bq_403_permission.md"],
+            "restricted_docs": [],
+            "expected_refusal": False,
+            "reference_facts": "Grant roles/bigquery.jobUser.",
+        },
+        {
+            "id": "t2",
+            "category": "dbt_catalog",
+            "question": "What partitions fct_orders_daily?",
+            "user_role": "analyst",
+            "expected_docs": ["catalog/dbt_models.yml"],
+            "restricted_docs": [],
+            "expected_refusal": False,
+            "reference_facts": "Partitioned by order_date.",
+        },
+    ]
+    dataset_path = tmp_path / "mini.json"
+    dataset_path.write_text(json.dumps(mini_dataset), encoding="utf-8")
+    output_path = tmp_path / "latest_report.json"
+
+    chunk1 = RetrievedChunk(
+        chunk_id="c1",
+        doc_id="runbooks/runbook_bq_403_permission.md",
+        content="Grant roles/bigquery.jobUser.",
+        score=0.9,
+        domain="runbook",
+        allowed_roles=["data_engineer"],
+    )
+    chunk2 = RetrievedChunk(
+        chunk_id="c2",
+        doc_id="catalog/dbt_models.yml",
+        content="partition_key: order_date",
+        score=0.9,
+        domain="catalog",
+        allowed_roles=["analyst"],
+    )
+    retriever = _FakeRetriever(
+        responses={
+            ("How to fix ERR_BQ_403_SA_TOKEN?", "vector_only"): [chunk1],
+            ("How to fix ERR_BQ_403_SA_TOKEN?", "hybrid_rerank"): [chunk1],
+            ("What partitions fct_orders_daily?", "vector_only"): [chunk2],
+            ("What partitions fct_orders_daily?", "hybrid_rerank"): [chunk2],
+        }
+    )
+    generator = _FakeGenerator()
+
+    created_clients: list[_FakeJudgeClient] = []
+
+    def fake_client_factory(api_key: str) -> _FakeJudgeClient:
+        assert api_key == "fake-gemini-key"
+        client = _FakeJudgeClient(
+            lambda **kwargs: SimpleNamespace(
+                text='{"faithfulness": 0.9, "answer_relevance": 0.9}'
+            )
+        )
+        created_clients.append(client)
+        return client
+
+    fake_types_mod = ModuleType("google.genai.types")
+    fake_types_mod.GenerateContentConfig = lambda **kwargs: SimpleNamespace(**kwargs)  # type: ignore[attr-defined]
+    fake_genai_mod = ModuleType("google.genai")
+    fake_genai_mod.Client = fake_client_factory  # type: ignore[attr-defined]
+    fake_genai_mod.types = fake_types_mod  # type: ignore[attr-defined]
+    fake_google_mod = ModuleType("google")
+    fake_google_mod.genai = fake_genai_mod  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "google", fake_google_mod)
+    monkeypatch.setitem(sys.modules, "google.genai", fake_genai_mod)
+    monkeypatch.setitem(sys.modules, "google.genai.types", fake_types_mod)
+    monkeypatch.setattr(
+        "eval.run_eval.get_settings",
+        lambda: SimpleNamespace(gemini_api_key="fake-gemini-key"),
+    )
+
+    results = run_both_modes(
+        retriever=retriever,  # type: ignore[arg-type]
+        generator=generator,  # type: ignore[arg-type]
+        dataset_path=dataset_path,
+        output_path=output_path,
+        judge_client=None,
+        postgres=None,
+        delay_seconds=0.0,
+    )
+
+    assert len(results) == 2
+    assert len(created_clients) == 1
+    assert len(created_clients[0].models.calls) == 4
+    assert all("config" in call for call in created_clients[0].models.calls)

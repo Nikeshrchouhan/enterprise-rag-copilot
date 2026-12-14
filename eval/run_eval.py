@@ -183,6 +183,18 @@ def _call_judge_llm(
     raise RuntimeError("Unreachable judge retry loop exit")
 
 
+def _resolve_judge_client(judge_client: Any) -> tuple[Any, bool]:
+    """Resolve the Gemini judge client once per run, lazily importing ``google.genai``."""
+    if judge_client is not None:
+        return judge_client, False
+    settings = get_settings()
+    if settings.gemini_api_key:
+        from google import genai
+
+        return genai.Client(api_key=settings.gemini_api_key), True
+    return None, False
+
+
 def _score_case_quality(
     case: dict[str, Any],
     answer: str,
@@ -191,6 +203,7 @@ def _score_case_quality(
     rbac_isolated: float,
     judge_client: Any,
     judge_model: str,
+    use_genai_config: bool = False,
     delay_seconds: float = 0.0,
 ) -> tuple[float, float]:
     expected_refusal = bool(case.get("expected_refusal", False))
@@ -206,17 +219,7 @@ def _score_case_quality(
     question = str(case["question"])
     reference_facts = str(case.get("reference_facts", ""))
 
-    active_client = judge_client
-    use_genai_config = False
-    if active_client is None:
-        settings = get_settings()
-        if settings.gemini_api_key:
-            from google import genai
-
-            active_client = genai.Client(api_key=settings.gemini_api_key)
-            use_genai_config = True
-
-    if active_client is None:
+    if judge_client is None:
         return _deterministic_overlap_scores(question, answer, reference_facts, context_text)
 
     prompt = _JUDGE_PROMPT_TEMPLATE.format(
@@ -227,7 +230,7 @@ def _score_case_quality(
     )
     try:
         scores = _call_judge_llm(
-            active_client,
+            judge_client,
             judge_model,
             prompt,
             use_genai_config=use_genai_config,
@@ -252,6 +255,7 @@ def run_evaluation(
     judge_client: Any = None,
     postgres: PostgresRepo | None = None,
     delay_seconds: float = 0.0,
+    _use_genai_config: bool | None = None,
 ) -> dict[str, Any]:
     """Run all golden dataset cases under ``search_mode`` and return aggregate metrics."""
     if search_mode not in ("hybrid_rerank", "vector_only"):
@@ -262,6 +266,11 @@ def run_evaluation(
     )
     if not cases:
         raise ValueError(f"Evaluation dataset is empty: {dataset_path}")
+
+    if _use_genai_config is None:
+        active_judge_client, use_genai_config = _resolve_judge_client(judge_client)
+    else:
+        active_judge_client, use_genai_config = judge_client, _use_genai_config
 
     judge_model = getattr(generator, "model", "gemini-2.5-flash")
     recalls: list[float] = []
@@ -295,8 +304,9 @@ def run_evaluation(
             citations=gen_result.citations,
             chunks=chunks,
             rbac_isolated=rbac_ok,
-            judge_client=judge_client,
+            judge_client=active_judge_client,
             judge_model=judge_model,
+            use_genai_config=use_genai_config,
             delay_seconds=delay_seconds,
         )
         case_latency_ms = int(retrieval_ms + rerank_ms + gen_result.llm_ms)
@@ -372,6 +382,7 @@ def run_both_modes(
 ) -> list[dict[str, Any]]:
     """Run ``vector_only`` and ``hybrid_rerank`` evaluations and persist ``latest_report.json``."""
     effective_delay = (4.0 if judge_client is None else 0.0) if delay_seconds is None else delay_seconds
+    active_judge_client, use_genai_config = _resolve_judge_client(judge_client)
     results: list[dict[str, Any]] = []
     for mode in ("vector_only", "hybrid_rerank"):
         report = run_evaluation(
@@ -379,9 +390,10 @@ def run_both_modes(
             retriever=retriever,
             generator=generator,
             dataset_path=dataset_path,
-            judge_client=judge_client,
+            judge_client=active_judge_client,
             postgres=postgres,
             delay_seconds=effective_delay,
+            _use_genai_config=use_genai_config,
         )
         results.append(report)
 
