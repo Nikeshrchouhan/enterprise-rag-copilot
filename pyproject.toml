@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rag-copilot"
+version = "0.1.0"
+description = "Enterprise Data Catalog & Incident Copilot RAG platform"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi",
+    "uvicorn[standard]",
+    "pydantic-settings",
+    "psycopg[binary]",
+    "qdrant-client",
+    "minio",
+    "prefect>=3.0",
+    "google-genai",
+    "fastembed",
+    "pymupdf4llm",
+    "fpdf2",
+    "pyyaml",
+    "streamlit",
+    "httpx",
+    "pytest",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src", "."]
+markers = [
+    "integration: end-to-end tests requiring live Docker stack",
+]
